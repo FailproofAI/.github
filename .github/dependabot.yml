@@ -1,0 +1,22 @@
+# Keeps the org-wide secret scan current. A release must be 7 days old before
+# it is offered, which gives a hijacked release time to be pulled first.
+version: 2
+updates:
+  # The gitleaks image every repository's PRs are scanned with. Its PR runs the
+  # scan with the new image before it merges.
+  - package-ecosystem: "docker"
+    directory: "/gitleaks"
+    labels: ["dependencies"]
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
+  # The actions the workflow uses, pinned to commit SHAs.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    labels: ["dependencies"]
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
