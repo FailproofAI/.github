@@ -1,0 +1,163 @@
+# gitleaks: the secret scan for every FailproofAI repository (SOC 2 CC7.1).
+#
+# HOW IT RUNS
+#
+#   * As a required workflow. The org ruleset's "Require workflows to pass"
+#     rule names this file at refs/heads/main, so it runs on every pull request
+#     in every repository the ruleset covers, and the PR cannot merge until it
+#     passes. No repository needs its own copy.
+#   * As a reusable workflow (`workflow_call`). agenteye calls it from its
+#     ci.yml, so its `CI gate` waits on it for PRs into staging and main alike.
+#   * By hand (`workflow_dispatch`): scans the whole history of the branch.
+#
+# WHAT IT SCANS
+#
+#   * A pull request: only the commits it adds (origin/<base>..HEAD). History
+#     that is already merged is not judged again on every PR. Every repository's
+#     full history was scanned once when this was rolled out (December 2026).
+#   * A pull request that changes the repository's .gitleaksignore or
+#     .gitleaks.toml: the whole history, so an allow-list edit is tested against
+#     everything it could hide.
+#   * A merge-queue group: the commits the group adds.
+#   * Anything else (a manual run): the whole history of the branch.
+#
+# WHEN IT FAILS
+#
+#   The log names the file, line, commit and rule. The value itself is redacted.
+#   * A real credential: treat it as leaked even if the PR never merges, because
+#     the branch is already on GitHub. Rotate it at the provider and record the
+#     rotation, then take it out of the branch (rewrite the commits, or close the
+#     PR and delete the branch).
+#   * A test value, a placeholder or an id that is public by design: put
+#     `gitleaks:allow` in a comment on that line, or add the finding's
+#     fingerprint (printed in the log) to .gitleaksignore at the repository root
+#     with a one-line reason above it. Either way it is visible in review.
+#
+# THE GITLEAKS VERSION
+#
+#   gitleaks/Dockerfile in this repository pins the image by tag and digest.
+#   Nothing builds that file: this workflow reads its FROM line and runs that
+#   image. Dependabot (docker, /gitleaks) moves the pin, and its PR runs this
+#   workflow with the new image before it merges. Once it merges, every
+#   repository uses it on its next PR.
+
+name: gitleaks
+
+on:
+  pull_request:
+  merge_group:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the PR's base branch and every commit it adds
+          persist-credentials: false
+
+      # The image pin lives here, in FailproofAI/.github, whichever repository is
+      # being scanned. A PR to this repository (a Dependabot bump, say) is
+      # scanned with the pin it proposes, so the new image is tested before
+      # every other repository starts using it.
+      - name: Check out the gitleaks pin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FailproofAI/.github
+          ref: ${{ github.repository == 'FailproofAI/.github' && github.sha || 'main' }}
+          path: .gitleaks-pin
+          sparse-checkout: gitleaks/Dockerfile
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Choose the commits to scan
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          case "${EVENT}" in
+            pull_request)
+              base="origin/${BASE_REF}"
+              changed=$(git diff --name-only --no-renames "${base}...HEAD")
+              if grep -qxE '\.gitleaksignore|\.gitleaks\.toml' <<<"${changed}"; then
+                echo "This PR changes the allow-list or the config: scanning the whole history."
+                opts="HEAD"
+              else
+                opts="${base}..HEAD"
+                echo "Scanning the $(git rev-list --count "${opts}") commit(s) this PR adds:"
+                git log --oneline "${opts}" | sed 's/^/  /'
+              fi
+              ;;
+            merge_group)
+              opts="${MERGE_GROUP_BASE}..HEAD"
+              echo "Scanning the commits this merge group adds."
+              ;;
+            *)
+              opts="HEAD"
+              echo "Scanning the whole history of ${GITHUB_REF_NAME}."
+              ;;
+          esac
+          echo "log_opts=${opts}" >>"$GITHUB_OUTPUT"
+          echo "commits=$(git rev-list --count --no-merges ${opts})" >>"$GITHUB_OUTPUT"
+
+      - name: Scan for secrets
+        id: scan
+        env:
+          LOG_OPTS: ${{ steps.range.outputs.log_opts }}
+          COMMITS: ${{ steps.range.outputs.commits }}
+        run: |
+          set -euo pipefail
+          image=$(awk 'toupper($1) == "FROM" { print $2; exit }' .gitleaks-pin/gitleaks/Dockerfile)
+          # Only a gitleaks image pinned by digest runs here.
+          if [[ ! "${image}" =~ ^ghcr\.io/gitleaks/gitleaks:v[0-9.]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::gitleaks/Dockerfile must pin ghcr.io/gitleaks/gitleaks:<version>@sha256:<digest>, found '${image}'"
+            exit 1
+          fi
+          echo "Image: ${image}"
+          args=(git . --no-banner --redact --verbose --log-opts="${LOG_OPTS}")
+          if [ -f .gitleaks.toml ]; then args+=(--config .gitleaks.toml); fi
+          if [ -f .gitleaksignore ]; then args+=(--gitleaks-ignore-path .gitleaksignore); fi
+          # Read-only mount: the scan only reads git history. A finding fails
+          # this command, and with it the step.
+          log="${RUNNER_TEMP}/gitleaks.log"
+          docker run --rm -v "${PWD}:/repo:ro" -w /repo "${image}" "${args[@]}" 2>&1 | tee "${log}"
+          # gitleaks fails OPEN when its own git call breaks: it logs an error,
+          # scans 0 commits and exits 0 with "no leaks found". Treat any error
+          # it logs, or 0 commits scanned when there were commits to scan, as a
+          # failed scan.
+          # Its log is coloured even without a terminal, so strip that first.
+          plain=$(sed 's/\x1b\[[0-9;]*m//g' "${log}")
+          if grep -q ' ERR ' <<<"${plain}"; then
+            echo "::error::gitleaks reported an error, so the scan may be incomplete. See the log above."
+            exit 1
+          fi
+          scanned=$(sed -n 's/.* \([0-9][0-9]*\) commits scanned.*/\1/p' <<<"${plain}" | tail -1)
+          if [ "${COMMITS}" -gt 0 ] && [ "${scanned:-0}" -eq 0 ]; then
+            echo "::error::gitleaks scanned 0 commits, but ${COMMITS} were due. The scan did not run."
+            exit 1
+          fi
+
+      - name: Explain a failed scan
+        if: failure() && steps.scan.outcome == 'failure'
+        run: |
+          cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## gitleaks found a secret-shaped value
+
+          The scan step's log names the file, line, commit and rule. The value itself is redacted.
+
+          - **A real credential:** treat it as leaked even if this PR never merges, because the branch is already on GitHub. Rotate it at the provider and record the rotation, then take it out of the branch.
+          - **A test value, a placeholder or a public id:** put `gitleaks:allow` in a comment on that line, or add the finding's fingerprint to `.gitleaksignore` at the repository root with a one-line reason.
+
+          How this check works: https://github.com/FailproofAI/.github/blob/main/gitleaks/README.md
+          EOF
